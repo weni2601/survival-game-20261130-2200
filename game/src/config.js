@@ -1,112 +1,71 @@
-// Every tuning number and colour in one place. The world is 1760x1000 logical units; the
-// camera shows a 1280x720 window of it and follows the player, so the danger is always in
-// view before it arrives. The renderer scales the window to the browser size.
+// Emberwood — shared tuning constants. One place for every number the
+// game balances on, so a tweak never means hunting through the logic.
+export const VIEW_W = 1280;
+export const VIEW_H = 720;
+export const WORLD_W = 1760;
+export const WORLD_H = 1000;
 
-export const VIEW = { width: 1280, height: 720 };
-export const WORLD = { width: 1760, height: 1000 };
+// A full day is 200 seconds: dawn, day, dusk, night.
+export const DAY_LENGTH = 200;
+export const PHASES = [
+  { name: 'dawn', from: 0, to: 20 },
+  { name: 'day', from: 20, to: 110 },
+  { name: 'dusk', from: 110, to: 150 },
+  { name: 'night', from: 150, to: 200 },
+];
 
-/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
-export const STEP = 1 / 60;
+export const PLAYER_SPEED = 175;
+export const PLAYER_RADIUS = 14;
+export const GATHER_RANGE = 52;
+export const GATHER_TIME = 0.9;
 
-export const PLAYER = {
-  radius: 16,
-  speed: 210,
-  swingRange: 78,
-  swingDamage: 25,
-  swingCooldown: 0.35,
-  gatherRange: 64,
-  chopTime: 0.55,
-  maxHealth: 100,
-  maxHunger: 100,
+export const COSTS = {
+  campfire: { wood: 5, stone: 3 },
+  torch: { wood: 2 },
+  roast: { berry: 3 },
 };
+export const FIRE_LIGHT_RADIUS = 200;
+export const FIRE_SAFE_RADIUS = 150;
+export const TORCH_LIGHT_RADIUS = 95;
+export const TORCH_SECONDS = 45;
+export const FIRE_FUEL_SECONDS = 240;
 
-export const DAY = {
-  /** Seconds in one full day/night cycle. */
-  length: 200,
-  dawn: 30,
-  day: 110,
-  dusk: 25,
-  night: 35,
-  /** Hunger lost per second while awake. */
-  hungerPerSecond: 0.55,
-  /** Health lost per second while starving, and regained per second while fed and warm. */
-  starvePerSecond: 2.5,
-  regenPerSecond: 1.6,
+export const WOLF_STALK_SPEED = 118;
+export const WOLF_CHASE_SPEED = 168;
+export const WOLF_BITE_DAMAGE = 8;
+export const WOLF_BITE_COOLDOWN = 1.2;
+
+export const HUNGER_DRAIN_PER_SEC = 0.32;
+export const HUNGER_STARVE_DAMAGE_PER_SEC = 1.6;
+export const HEALTH_REGEN_PER_SEC = 1.1;
+export const MEAL_HUNGER = 35;
+export const BERRY_HUNGER = 12;
+
+// The seed every staged screenshot and every deterministic run uses.
+export const DEFAULT_SEED = 7;
+
+export const COLORS = {
+  grassA: '#4d7a3a',
+  grassB: '#557f40',
+  dirt: '#8a6b46',
+  pond: '#3f6d8e',
+  pondEdge: '#6d9cbd',
+  trunk: '#6b4a2f',
+  leaf: '#2f6b2a',
+  leafLight: '#3f8a35',
+  rock: '#8d8d94',
+  rockDark: '#6f6f77',
+  berryBush: '#2c5c2f',
+  berry: '#d84a6a',
+  playerShirt: '#c96f2e',
+  playerSkin: '#e8b98a',
+  playerHat: '#7a4a22',
+  wolf: '#5a5f6b',
+  wolfDark: '#3c4048',
+  deer: '#a9804f',
+  fireCore: '#ffd23e',
+  fireMid: '#ff8c2e',
+  fireEdge: '#e84a1f',
+  hudPanel: 'rgba(24, 18, 10, 0.72)',
+  hudText: '#f2e6c8',
 };
-
-export const TREE = { hits: 3, woodPerHit: 2, regrowSeconds: 90 };
-export const ROCK = { hits: 3, stonePerHit: 2, regrowSeconds: 150 };
-export const BUSH = { berries: 3, regrowSeconds: 60 };
-
-export const CRAFT = {
-  campfire: { wood: 5, stone: 3, lightRadius: 270, label: 'Campfire' },
-  torch: { wood: 2, lightRadius: 130, label: 'Torch' },
-  roast: { berries: 3, hunger: 45, health: 5, label: 'Roast berries' },
-};
-export const BERRY_FOOD = 10;
-
-export const WOLF = {
-  hp: 50,
-  speed: 165,
-  stalkSpeed: 70,
-  chaseRange: 330,
-  attackRange: 34,
-  biteDamage: 10,
-  biteCooldown: 0.9,
-  /** How close a wolf dares to come to a campfire's light. */
-  fireKeepOut: 250,
-  /** How close a wolf dares to come to a lit torch. */
-  torchKeepOut: 95,
-  fleeHp: 15,
-};
-
-export const DEER = { speed: 90, fleeRange: 130 };
-
-/** How many of each thing the world starts with. */
-export const WORLD_GEN = { trees: 38, rocks: 16, bushes: 16, deer: 3, flowers: 60 };
-
-export const WEATHER = { rainChancePerDay: 0.3, rainSeconds: 28 };
-
-export const PALETTE = {
-  backdrop: '#0d0f14',
-  grassDay: '#5d8a4a',
-  grassNight: '#1d2b33',
-  grassDry: '#7d9a52',
-  dirt: '#8a6b4a',
-  dirtDark: '#6b5138',
-  water: '#3f7d9e',
-  waterNight: '#1c3d52',
-  pine: '#2c5a34',
-  pineDark: '#1e4025',
-  oak: '#4a7a35',
-  oakTrunk: '#6b4a2f',
-  rock: '#8d9299',
-  rockDark: '#6e737a',
-  berry: '#c94f6d',
-  bush: '#3f7038',
-  flower: '#e8b84b',
-  player: '#e8a34c',
-  playerHood: '#7a4a2b',
-  wolf: '#79808f',
-  wolfDark: '#4a505c',
-  wolfEye: '#ff5a45',
-  deer: '#a9805a',
-  fireCore: '#ffd23f',
-  fireMid: '#ff7b2f',
-  fireEdge: '#e84b1f',
-  ember: '#ffb347',
-  hudPanel: 'rgba(16, 20, 26, 0.78)',
-  hudBorder: '#3a4556',
-  text: '#f2ead8',
-  muted: '#b8b09a',
-  health: '#e84b3f',
-  hunger: '#e8a34c',
-  gold: '#f2c94c',
-  nightOverlay: 'rgba(8, 12, 34, 0.55)',
-  duskOverlay: 'rgba(58, 24, 40, 0.28)',
-};
-
-export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-
-/** Where the best run is kept between visits (this browser only). */
-export const BEST_KEY = 'emberwood.best-days';

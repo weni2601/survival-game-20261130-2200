@@ -1,111 +1,107 @@
-// Original sounds, synthesised live with WebAudio — no audio files, no network. Every sound
-// is a few oscillators or a burst of filtered noise. Audio starts only after the player's
-// first gesture (browsers forbid it before), and every call is guarded: silence is always
-// better than a crash.
-
+// Emberwood — all sound is synthesised with WebAudio. No audio files,
+// no network, just short oscillator blips and filtered noise.
 export function createAudio() {
-  let context = null;
+  let ctx = null;
   let master = null;
-  let fireGain = null;
+  let crackleTimer = null;
 
   function ensure() {
-    if (context !== null) return true;
+    if (ctx) return true;
     try {
-      const AC = window.AudioContext ?? window.webkitAudioContext;
+      const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
-      context = new AC();
-      master = context.createGain();
-      master.gain.value = 0.25;
-      master.connect(context.destination);
-      // The campfire's crackle: looped noise, quiet, gated by distance in play().
-      const len = context.sampleRate * 2;
-      const buffer = context.createBuffer(1, len, context.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
-      const noise = context.createBufferSource();
-      noise.buffer = buffer;
-      noise.loop = true;
-      const filter = context.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = 420;
-      fireGain = context.createGain();
-      fireGain.gain.value = 0;
-      noise.connect(filter);
-      filter.connect(fireGain);
-      fireGain.connect(master);
-      noise.start();
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = 0.16;
+      master.connect(ctx.destination);
       return true;
-    } catch {
+    } catch (_err) {
       return false;
     }
   }
 
-  function tone(freq, dur, type, vol, slideTo) {
-    if (!ensure() || context.state === 'suspended') return;
-    try {
-      const t = context.currentTime;
-      const osc = context.createOscillator();
-      const gain = context.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, t);
-      if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
-      gain.gain.setValueAtTime(vol, t);
-      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start(t);
-      osc.stop(t + dur + 0.02);
-    } catch {
-      // Silence on failure.
-    }
+  function blip(freqFrom, freqTo, seconds, type, volume) {
+    if (!ensure()) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const t0 = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqFrom, t0);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqTo), t0 + seconds);
+    gain.gain.setValueAtTime(volume, t0);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + seconds);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + seconds + 0.02);
   }
 
-  function thud(vol) {
-    if (!ensure() || context.state === 'suspended') return;
-    try {
-      const t = context.currentTime;
-      const len = context.sampleRate * 0.12;
-      const buffer = context.createBuffer(1, len, context.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-      const src = context.createBufferSource();
-      src.buffer = buffer;
-      const filter = context.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = 300;
-      const gain = context.createGain();
-      gain.gain.value = vol;
-      src.connect(filter);
-      filter.connect(gain);
-      gain.connect(master);
-      src.start(t);
-    } catch {
-      // Silence on failure.
+  function noiseBurst(seconds, filterFreq, volume) {
+    if (!ensure()) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const t0 = ctx.currentTime;
+    const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i += 1) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / length);
     }
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = filterFreq;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(volume, t0);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + seconds);
+    source.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    source.start(t0);
   }
 
   return {
-    /** Call on the first user gesture so the context is allowed to start. */
     unlock() {
-      if (ensure() && context.state === 'suspended') context.resume().catch(() => {});
+      ensure();
     },
-    chop() { thud(0.7); tone(140, 0.08, 'triangle', 0.25, 70); },
-    pickup() { tone(660, 0.09, 'sine', 0.3, 990); },
-    craft() { tone(523, 0.1, 'sine', 0.25); setTimeout(() => tone(659, 0.1, 'sine', 0.25), 90); setTimeout(() => tone(784, 0.16, 'sine', 0.25), 180); },
-    eat() { tone(440, 0.08, 'sine', 0.25, 330); setTimeout(() => tone(554, 0.1, 'sine', 0.22), 90); },
-    hurt() { tone(220, 0.25, 'sawtooth', 0.3, 90); },
-    wolfDown() { tone(300, 0.3, 'square', 0.2, 120); },
-    swing() { tone(900, 0.07, 'sine', 0.12, 300); },
-    night() { tone(196, 0.5, 'sine', 0.2, 147); setTimeout(() => tone(147, 0.6, 'sine', 0.18), 250); },
-    dawn() { tone(392, 0.3, 'sine', 0.2); setTimeout(() => tone(523, 0.4, 'sine', 0.2), 200); },
-    fail() { tone(160, 0.15, 'square', 0.15, 110); },
-    /** The fire's crackle follows how close the player stands to a campfire (0..1). */
-    setFireLevel(level) {
-      if (fireGain === null || context === null) return;
-      try {
-        fireGain.gain.setTargetAtTime(level * 0.12, context.currentTime, 0.2);
-      } catch {
-        // Silence on failure.
+    chop() {
+      noiseBurst(0.09, 900, 0.5);
+      blip(190, 90, 0.08, 'triangle', 0.35);
+    },
+    pickup() {
+      blip(660, 990, 0.09, 'sine', 0.4);
+    },
+    craft() {
+      blip(330, 520, 0.12, 'triangle', 0.4);
+      setTimeout(() => blip(520, 780, 0.12, 'triangle', 0.35), 110);
+    },
+    eat() {
+      blip(300, 180, 0.1, 'sine', 0.4);
+      setTimeout(() => blip(280, 170, 0.1, 'sine', 0.35), 130);
+    },
+    bite() {
+      noiseBurst(0.16, 500, 0.7);
+      blip(140, 60, 0.18, 'sawtooth', 0.4);
+    },
+    growl() {
+      blip(90, 55, 0.5, 'sawtooth', 0.22);
+    },
+    dawn() {
+      blip(392, 392, 0.25, 'sine', 0.3);
+      setTimeout(() => blip(523, 523, 0.3, 'sine', 0.3), 220);
+      setTimeout(() => blip(659, 659, 0.4, 'sine', 0.3), 440);
+    },
+    startFireCrackle() {
+      if (crackleTimer || !ensure()) return;
+      crackleTimer = setInterval(() => {
+        if (Math.random() < 0.6) noiseBurst(0.05, 1400, 0.12);
+      }, 240);
+    },
+    stopFireCrackle() {
+      if (crackleTimer) {
+        clearInterval(crackleTimer);
+        crackleTimer = null;
       }
     },
   };

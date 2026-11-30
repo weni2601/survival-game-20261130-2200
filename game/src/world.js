@@ -1,687 +1,502 @@
-// Emberwood's rules and state, with no drawing and no browser in it: the player, the world
-// (trees, rocks, berry bushes, a pond), the day/night cycle, weather, wolves and deer,
-// gathering, crafting, combat, hunger and health. step() advances one fixed step and returns
-// what happened as bit flags, so the caller can react (sounds, announcements) without the
-// world knowing about screens or sound. Nothing here allocates after createWorld returns,
-// and every random choice comes from the seeded generator, so a seed replays identically.
-
+// Emberwood — the world: terrain, resources, creatures, the day-night
+// clock, and every rule that makes the loop survive. Pure state plus an
+// update step; drawing lives in render.js.
 import {
-  BERRY_FOOD, BUSH, CRAFT, DAY, DEER, PLAYER, ROCK, TREE, VIEW, WEATHER, WOLF, WORLD,
-  WORLD_GEN,
+  WORLD_W,
+  WORLD_H,
+  DAY_LENGTH,
+  PHASES,
+  PLAYER_SPEED,
+  PLAYER_RADIUS,
+  GATHER_RANGE,
+  GATHER_TIME,
+  COSTS,
+  FIRE_LIGHT_RADIUS,
+  FIRE_SAFE_RADIUS,
+  TORCH_LIGHT_RADIUS,
+  TORCH_SECONDS,
+  FIRE_FUEL_SECONDS,
+  WOLF_STALK_SPEED,
+  WOLF_CHASE_SPEED,
+  WOLF_BITE_DAMAGE,
+  WOLF_BITE_COOLDOWN,
+  HUNGER_DRAIN_PER_SEC,
+  HUNGER_STARVE_DAMAGE_PER_SEC,
+  HEALTH_REGEN_PER_SEC,
+  MEAL_HUNGER,
+  BERRY_HUNGER,
 } from './config.js';
-import { ACTION_ATTACK, ACTION_CRAFT_FIRE, ACTION_CRAFT_ROAST, ACTION_CRAFT_TORCH, ACTION_EAT } from './input.js';
+import { mulberry32, range, int, clamp, dist, angleTo } from './random.js';
 
-export const EVENT_HIT = 1;
-export const EVENT_GATHER = 2;
-export const EVENT_CRAFT = 4;
-export const EVENT_WOLF_DOWN = 8;
-export const EVENT_OVER = 16;
-export const EVENT_NIGHT = 32;
-export const EVENT_DAWN = 64;
-export const EVENT_EAT = 128;
-export const EVENT_FAIL = 256;
-
-export const KIND_TREE = 0;
-export const KIND_ROCK = 1;
-export const KIND_BUSH = 2;
-
-export const PHASE_DAWN = 'dawn';
-export const PHASE_DAY = 'day';
-export const PHASE_DUSK = 'dusk';
-export const PHASE_NIGHT = 'night';
-
-const POOL_PARTICLES = 256;
-
-function distance(ax, ay, bx, by) {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return Math.sqrt(dx * dx + dy * dy);
+export function phaseAt(time) {
+  const t = ((time % DAY_LENGTH) + DAY_LENGTH) % DAY_LENGTH;
+  for (const phase of PHASES) {
+    if (t >= phase.from && t < phase.to) return phase.name;
+  }
+  return 'night';
 }
 
-export function createWorld(random) {
-  const state = {
-    player: {
-      x: 0, y: 0, facing: 0, health: PLAYER.maxHealth, hunger: PLAYER.maxHunger,
-      invulnerable: 0, swingTimer: 0, swingAngle: 0, torchLit: false,
-      gatherTarget: null, gatherProgress: 0, moving: false,
-    },
-    inventory: { wood: 0, stone: 0, berries: 0, meals: 0 },
-    trees: [],
-    rocks: [],
-    bushes: [],
-    campfires: [],
-    wolves: [],
-    deer: [],
-    flowers: [],
-    particles: [],
-    clouds: [],
-    fireflies: [],
-    rainDrops: [],
-    pond: { x: 0, y: 0, w: 0, h: 0 },
-    toasts: [],
-    day: 1,
-    dayTime: DAY.dawn + 10,
-    phase: PHASE_DAY,
-    raining: false,
-    rainTimer: 0,
-    wolfSpawnTimer: 0,
-    scoutSpawned: false,
-    stats: { gathered: 0, wolvesDrivenOff: 0, mealsCooked: 0, treesFelled: 0 },
-    camera: { x: 0, y: 0 },
-    elapsed: 0,
-    over: false,
-  };
+// 1.0 at noon, ~0.22 at deep night. Drives the lighting overlay.
+export function daylightAt(time) {
+  const t = ((time % DAY_LENGTH) + DAY_LENGTH) % DAY_LENGTH;
+  if (t < 20) return 0.35 + (0.65 * t) / 20; // dawn
+  if (t < 110) return 1.0; // day
+  if (t < 150) return 1.0 - (0.78 * (t - 110)) / 40; // dusk
+  if (t < 175) return 0.22; // night
+  return 0.22 + (0.13 * (t - 175)) / 25; // late night easing into dawn
+}
 
-  for (let i = 0; i < POOL_PARTICLES; i += 1) {
-    state.particles.push({ active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, maxLife: 1, size: 2, color: '#fff', gravity: 0 });
-  }
-  for (let i = 0; i < 6; i += 1) state.clouds.push({ x: 0, y: 0, speed: 0, size: 0 });
-  for (let i = 0; i < 26; i += 1) state.fireflies.push({ x: 0, y: 0, phase: 0, speed: 0 });
-  for (let i = 0; i < 60; i += 1) state.rainDrops.push({ x: 0, y: 0, speed: 0, len: 0 });
+export function createWorld(seed) {
+  const rng = mulberry32(seed);
+  const nodes = [];
+  const pond = { x: 1280, y: 260, rx: 190, ry: 110 };
 
-  function freeParticle() {
-    for (let i = 0; i < state.particles.length; i += 1) if (!state.particles[i].active) return state.particles[i];
-    return null;
+  function onPond(x, y) {
+    const dx = (x - pond.x) / pond.rx;
+    const dy = (y - pond.y) / pond.ry;
+    return dx * dx + dy * dy < 1.05;
   }
 
-  function spawnParticle(x, y, vx, vy, life, size, color, gravity) {
-    const p = freeParticle();
-    if (p === null) return;
-    p.active = true;
-    p.x = x; p.y = y; p.vx = vx; p.vy = vy;
-    p.life = life; p.maxLife = life; p.size = size; p.color = color; p.gravity = gravity;
-  }
-
-  function burst(x, y, count, color, speed, size, gravity) {
-    for (let i = 0; i < count; i += 1) {
-      const a = random() * Math.PI * 2;
-      const s = speed * (0.4 + random() * 0.8);
-      spawnParticle(x, y, Math.cos(a) * s, Math.sin(a) * s - speed * 0.3, 0.4 + random() * 0.4, size, color, gravity);
-    }
-  }
-
-  function pushToast(text) {
-    state.toasts.push({ text, ttl: 4.5 });
-    if (state.toasts.length > 3) state.toasts.shift();
-  }
-
-  function placeClear(x, y, minGap, others) {
-    for (const o of others) if (distance(x, y, o.x, o.y) < minGap) return false;
-    return true;
-  }
-
-  function scatter(count, minGap, margin) {
-    const spots = [];
+  function scatter(count, kind, minGap) {
+    const placed = [];
     let guard = 0;
-    while (spots.length < count && guard < count * 40) {
+    while (placed.length < count && guard < count * 40) {
       guard += 1;
-      const x = margin + random() * (WORLD.width - margin * 2);
-      const y = margin + random() * (WORLD.height - margin * 2);
-      if (x > state.pond.x - 40 && x < state.pond.x + state.pond.w + 40 && y > state.pond.y - 40 && y < state.pond.y + state.pond.h + 40) continue;
-      if (distance(x, y, WORLD.width / 2, WORLD.height / 2) < 70) continue;
-      if (placeClear(x, y, minGap, spots)) spots.push({ x, y });
+      const x = range(rng, 70, WORLD_W - 70);
+      const y = range(rng, 70, WORLD_H - 70);
+      if (onPond(x, y)) continue;
+      if (dist(x, y, WORLD_W / 2, WORLD_H / 2) < 90) continue;
+      if (placed.some((p) => dist(x, y, p.x, p.y) < minGap)) continue;
+      placed.push({ x, y });
     }
-    return spots;
+    return placed;
   }
 
-  function generate() {
-    state.pond = { x: WORLD.width - 420, y: 60, w: 340, h: 210 };
-    const treeSpots = scatter(WORLD_GEN.trees, 110, 70);
-    state.trees = treeSpots.map((s) => ({ x: s.x, y: s.y, kind: random() < 0.55 ? 'pine' : 'oak', hits: TREE.hits, alive: true, regrow: 0, sway: random() * Math.PI * 2 }));
-    const rockSpots = scatter(WORLD_GEN.rocks, 130, 70);
-    state.rocks = rockSpots.map((s) => ({ x: s.x, y: s.y, hits: ROCK.hits, alive: true, regrow: 0 }));
-    const bushSpots = scatter(WORLD_GEN.bushes, 140, 70);
-    state.bushes = bushSpots.map((s) => ({ x: s.x, y: s.y, berries: BUSH.berries, regrow: 0 }));
-    state.flowers = scatter(WORLD_GEN.flowers, 40, 50).map((s) => ({ x: s.x, y: s.y, color: random() < 0.5 ? '#e8b84b' : '#d97ba8' }));
-    state.campfires = [];
-    state.wolves = [];
-    state.deer = scatter(WORLD_GEN.deer, 200, 120).map((s) => ({ x: s.x, y: s.y, angle: random() * Math.PI * 2, state: 'wander', fleeTimer: 0, bob: random() * Math.PI * 2 }));
-    for (const c of state.clouds) {
-      c.x = random() * WORLD.width; c.y = 40 + random() * 220; c.speed = 6 + random() * 10; c.size = 90 + random() * 130;
-    }
-    for (const f of state.fireflies) {
-      f.x = random() * WORLD.width; f.y = random() * WORLD.height; f.phase = random() * Math.PI * 2; f.speed = 0.4 + random() * 0.8;
-    }
-    for (const d of state.rainDrops) {
-      d.x = random() * WORLD.width; d.y = random() * WORLD.height; d.speed = 420 + random() * 200; d.len = 12 + random() * 10;
-    }
+  for (const p of scatter(46, 'tree', 74)) {
+    nodes.push({ kind: 'tree', x: p.x, y: p.y, yields: 3, maxYields: 3, size: range(rng, 0.85, 1.25) });
+  }
+  for (const p of scatter(18, 'rock', 90)) {
+    nodes.push({ kind: 'rock', x: p.x, y: p.y, yields: 3, maxYields: 3, size: range(rng, 0.8, 1.2) });
+  }
+  for (const p of scatter(14, 'bush', 90)) {
+    nodes.push({ kind: 'bush', x: p.x, y: p.y, yields: 3, maxYields: 3, size: range(rng, 0.85, 1.2) });
   }
 
-  function phaseOf(t) {
-    if (t < DAY.dawn) return PHASE_DAWN;
-    if (t < DAY.dawn + DAY.day) return PHASE_DAY;
-    if (t < DAY.dawn + DAY.day + DAY.dusk) return PHASE_DUSK;
-    return PHASE_NIGHT;
+  // A winding dirt path across the map, for the eye to follow.
+  const path = [];
+  for (let i = 0; i <= 24; i += 1) {
+    const t = i / 24;
+    path.push({
+      x: 60 + t * (WORLD_W - 120) + Math.sin(t * 9.2) * 90,
+      y: 720 - t * 330 + Math.sin(t * 5.1) * 60,
+    });
   }
 
-  /** 1 in full daylight, about 0.22 in the deep night. */
-  function lightLevel() {
-    const t = state.dayTime;
-    if (t < DAY.dawn) return 0.45 + 0.55 * (t / DAY.dawn);
-    if (t < DAY.dawn + DAY.day) return 1;
-    if (t < DAY.dawn + DAY.day + DAY.dusk) return 1 - 0.78 * ((t - DAY.dawn - DAY.day) / DAY.dusk);
-    return 0.22;
+  const deer = [];
+  for (let i = 0; i < 3; i += 1) {
+    deer.push({
+      x: range(rng, 200, WORLD_W - 200),
+      y: range(rng, 150, WORLD_H - 150),
+      dir: range(rng, 0, Math.PI * 2),
+      graze: range(rng, 0, 3),
+      flee: 0,
+    });
   }
 
-  function nearestFire(x, y) {
-    let best = Infinity;
-    for (const f of state.campfires) best = Math.min(best, distance(x, y, f.x, f.y));
-    return best;
+  const raining = rng() < 0.35;
+  const clouds = [];
+  for (let i = 0; i < 6; i += 1) {
+    clouds.push({ x: range(rng, 0, WORLD_W), y: range(rng, 40, 320), s: range(rng, 90, 190), v: range(rng, 4, 9) });
+  }
+  const fireflies = [];
+  for (let i = 0; i < 26; i += 1) {
+    fireflies.push({ x: range(rng, 0, WORLD_W), y: range(rng, 0, WORLD_H), p: range(rng, 0, Math.PI * 2) });
+  }
+  const grassTufts = [];
+  for (let i = 0; i < 240; i += 1) {
+    grassTufts.push({ x: range(rng, 0, WORLD_W), y: range(rng, 0, WORLD_H), s: range(rng, 3, 7) });
   }
 
-  function isNight() {
-    return state.phase === PHASE_NIGHT;
-  }
-
-  function nearestResource() {
-    const p = state.player;
-    let best = null;
-    let bestD = PLAYER.gatherRange;
-    for (const t of state.trees) {
-      if (!t.alive) continue;
-      const d = distance(p.x, p.y, t.x, t.y);
-      if (d < bestD) { bestD = d; best = { kind: KIND_TREE, ref: t, d }; }
-    }
-    for (const r of state.rocks) {
-      if (!r.alive) continue;
-      const d = distance(p.x, p.y, r.x, r.y);
-      if (d < bestD) { bestD = d; best = { kind: KIND_ROCK, ref: r, d }; }
-    }
-    for (const b of state.bushes) {
-      if (b.berries <= 0) continue;
-      const d = distance(p.x, p.y, b.x, b.y);
-      if (d < bestD) { bestD = d; best = { kind: KIND_BUSH, ref: b, d }; }
-    }
-    return best;
-  }
-
-  function spawnWolf(x, y, scout) {
-    const w = { x, y, hp: WOLF.hp, state: scout ? 'scout' : 'stalk', biteTimer: 0, angle: 0, seed: random() * Math.PI * 2 };
-    state.wolves.push(w);
-    return w;
-  }
-
-  function spawnNightWolves() {
-    const count = Math.min(2 + (state.day - 1), 5);
-    for (let i = 0; i < count; i += 1) {
-      const edge = Math.floor(random() * 4);
-      let x = 0;
-      let y = 0;
-      if (edge === 0) { x = random() * WORLD.width; y = 40; }
-      else if (edge === 1) { x = random() * WORLD.width; y = WORLD.height - 40; }
-      else if (edge === 2) { x = 40; y = random() * WORLD.height; }
-      else { x = WORLD.width - 40; y = random() * WORLD.height; }
-      if (distance(x, y, state.player.x, state.player.y) < 500) { x = WORLD.width - x; y = WORLD.height - y; }
-      spawnWolf(x, y, false);
-    }
-  }
-
-  function reset() {
-    const p = state.player;
-    p.x = WORLD.width / 2; p.y = WORLD.height / 2 + 60;
-    p.facing = -Math.PI / 2; p.health = PLAYER.maxHealth; p.hunger = PLAYER.maxHunger;
-    p.invulnerable = 0; p.swingTimer = 0; p.torchLit = false;
-    p.gatherTarget = null; p.gatherProgress = 0; p.moving = false;
-    state.inventory = { wood: 0, stone: 0, berries: 0, meals: 0 };
-    state.day = 1;
-    state.dayTime = DAY.dawn + 10;
-    state.phase = PHASE_DAY;
-    state.raining = false;
-    state.rainTimer = 0;
-    state.wolfSpawnTimer = 0;
-    state.scoutSpawned = false;
-    state.stats = { gathered: 0, wolvesDrivenOff: 0, mealsCooked: 0, treesFelled: 0 };
-    state.toasts = [];
-    state.over = false;
-    state.elapsed = 0;
-    for (const pt of state.particles) pt.active = false;
-    generate();
-    state.camera.x = Math.max(0, Math.min(WORLD.width - VIEW.width, p.x - VIEW.width / 2));
-    state.camera.y = Math.max(0, Math.min(WORLD.height - VIEW.height, p.y - VIEW.height / 2));
-  }
-
-  function movePlayer(dx, dy, dt) {
-    const p = state.player;
-    const len = Math.sqrt(dx * dx + dy * dy);
-    if (len < 0.01) { p.moving = false; return; }
-    p.moving = true;
-    p.facing = Math.atan2(dy, dx);
-    const nx = p.x + (dx / len) * PLAYER.speed * dt;
-    const ny = p.y + (dy / len) * PLAYER.speed * dt;
-    p.x = Math.max(PLAYER.radius, Math.min(WORLD.width - PLAYER.radius, nx));
-    p.y = Math.max(PLAYER.radius, Math.min(WORLD.height - PLAYER.radius, ny));
-    // The pond is too deep to wade: push the player out along the shallowest side.
-    const pond = state.pond;
-    if (p.x > pond.x - PLAYER.radius && p.x < pond.x + pond.w + PLAYER.radius && p.y > pond.y - PLAYER.radius && p.y < pond.y + pond.h + PLAYER.radius) {
-      const left = p.x - (pond.x - PLAYER.radius);
-      const right = (pond.x + pond.w + PLAYER.radius) - p.x;
-      const top = p.y - (pond.y - PLAYER.radius);
-      const bottom = (pond.y + pond.h + PLAYER.radius) - p.y;
-      const m = Math.min(left, right, top, bottom);
-      if (m === left) p.x = pond.x - PLAYER.radius;
-      else if (m === right) p.x = pond.x + pond.w + PLAYER.radius;
-      else if (m === top) p.y = pond.y - PLAYER.radius;
-      else p.y = pond.y + pond.h + PLAYER.radius;
-    }
-    // Trunks and boulders block the way.
-    for (const t of state.trees) {
-      if (!t.alive) continue;
-      const d = distance(p.x, p.y, t.x, t.y);
-      if (d < PLAYER.radius + 12 && d > 0.01) {
-        p.x = t.x + ((p.x - t.x) / d) * (PLAYER.radius + 12);
-        p.y = t.y + ((p.y - t.y) / d) * (PLAYER.radius + 12);
-      }
-    }
-    for (const r of state.rocks) {
-      if (!r.alive) continue;
-      const d = distance(p.x, p.y, r.x, r.y);
-      if (d < PLAYER.radius + 16 && d > 0.01) {
-        p.x = r.x + ((p.x - r.x) / d) * (PLAYER.radius + 16);
-        p.y = r.y + ((p.y - r.y) / d) * (PLAYER.radius + 16);
-      }
-    }
-  }
-
-  function gather(dt) {
-    const p = state.player;
-    const target = nearestResource();
-    if (target === null) { p.gatherTarget = null; p.gatherProgress = 0; return 0; }
-    if (p.gatherTarget !== target.ref) { p.gatherTarget = target.ref; p.gatherProgress = 0; }
-    p.gatherProgress += dt;
-    if (p.gatherProgress < PLAYER.chopTime) return 0;
-    p.gatherProgress = 0;
-    let events = EVENT_GATHER;
-    if (target.kind === KIND_TREE) {
-      const t = target.ref;
-      t.hits -= 1;
-      state.inventory.wood += TREE.woodPerHit;
-      state.stats.gathered += TREE.woodPerHit;
-      burst(t.x, t.y - 10, 6, '#8a6b4a', 120, 3, 300);
-      burst(t.x, t.y - 30, 4, '#4a7a35', 60, 3, 120);
-      if (t.hits <= 0) {
-        t.alive = false;
-        t.regrow = TREE.regrowSeconds;
-        state.stats.treesFelled += 1;
-        burst(t.x, t.y - 20, 14, '#6b4a2f', 160, 4, 300);
-        pushToast('A tree falls. Wood gathered.');
-      }
-    } else if (target.kind === KIND_ROCK) {
-      const r = target.ref;
-      r.hits -= 1;
-      state.inventory.stone += ROCK.stonePerHit;
-      state.stats.gathered += ROCK.stonePerHit;
-      burst(r.x, r.y - 8, 6, '#8d9299', 120, 3, 300);
-      if (r.hits <= 0) {
-        r.alive = false;
-        r.regrow = ROCK.regrowSeconds;
-        pushToast('The rock breaks apart. Stone gathered.');
-      }
-    } else {
-      const b = target.ref;
-      const take = Math.min(BUSH.berries, b.berries);
-      b.berries -= take;
-      state.inventory.berries += take;
-      state.stats.gathered += take;
-      burst(b.x, b.y - 8, 6, '#c94f6d', 90, 3, 200);
-      if (b.berries <= 0) {
-        b.regrow = BUSH.regrowSeconds;
-        pushToast(`Picked ${take} berries. The bush will regrow.`);
-      }
-    }
-    return events;
-  }
-
-  function swing(aimAngle) {
-    const p = state.player;
-    if (p.swingTimer > 0) return 0;
-    p.swingTimer = PLAYER.swingCooldown;
-    p.swingAngle = aimAngle === null ? p.facing : aimAngle;
-    let events = 0;
-    for (const w of state.wolves) {
-      const d = distance(p.x, p.y, w.x, w.y);
-      if (d > PLAYER.swingRange + 18) continue;
-      const ang = Math.atan2(w.y - p.y, w.x - p.x);
-      let diff = Math.abs(ang - p.swingAngle);
-      if (diff > Math.PI) diff = Math.PI * 2 - diff;
-      if (diff > 1.1) continue;
-      w.hp -= PLAYER.swingDamage;
-      const kb = 26;
-      w.x += Math.cos(ang) * kb;
-      w.y += Math.sin(ang) * kb;
-      burst(w.x, w.y, 8, '#e8e4d8', 140, 3, 200);
-      if (w.hp <= 0) {
-        w.state = 'flee';
-        w.hp = 1;
-        state.stats.wolvesDrivenOff += 1;
-        events |= EVENT_WOLF_DOWN;
-        pushToast('A wolf yelps and flees into the dark.');
-      }
-    }
-    return events;
-  }
-
-  function tryCraft(kind) {
-    const inv = state.inventory;
-    const p = state.player;
-    if (kind === 'campfire') {
-      if (inv.wood < CRAFT.campfire.wood || inv.stone < CRAFT.campfire.stone) {
-        pushToast(`Campfire needs ${CRAFT.campfire.wood} wood and ${CRAFT.campfire.stone} stone.`);
-        return EVENT_FAIL;
-      }
-      const fx = p.x + Math.cos(p.facing) * 46;
-      const fy = p.y + Math.sin(p.facing) * 46;
-      if (fx < 30 || fx > WORLD.width - 30 || fy < 30 || fy > WORLD.height - 30) { pushToast('No room for a fire here.'); return EVENT_FAIL; }
-      for (const f of state.campfires) if (distance(fx, fy, f.x, f.y) < 130) { pushToast('Too close to another campfire.'); return EVENT_FAIL; }
-      if (fx > state.pond.x - 20 && fx < state.pond.x + state.pond.w + 20 && fy > state.pond.y - 20 && fy < state.pond.y + state.pond.h + 20) { pushToast('A fire cannot burn on the water.'); return EVENT_FAIL; }
-      inv.wood -= CRAFT.campfire.wood;
-      inv.stone -= CRAFT.campfire.stone;
-      state.campfires.push({ x: fx, y: fy, flicker: random() * Math.PI * 2 });
-      burst(fx, fy, 12, '#ffb347', 90, 3, -60);
-      pushToast('Campfire built. Its light keeps the wolves back.');
-      return EVENT_CRAFT;
-    }
-    if (kind === 'torch') {
-      if (p.torchLit) { pushToast('Your torch is already lit.'); return EVENT_FAIL; }
-      if (inv.wood < CRAFT.torch.wood) { pushToast(`A torch needs ${CRAFT.torch.wood} wood.`); return EVENT_FAIL; }
-      inv.wood -= CRAFT.torch.wood;
-      p.torchLit = true;
-      pushToast('Torch lit. Carry the light with you.');
-      return EVENT_CRAFT;
-    }
-    // roast
-    if (inv.berries < CRAFT.roast.berries) { pushToast(`Roasting needs ${CRAFT.roast.berries} berries.`); return EVENT_FAIL; }
-    if (nearestFire(p.x, p.y) > 150) { pushToast('Roast berries at a campfire.'); return EVENT_FAIL; }
-    inv.berries -= CRAFT.roast.berries;
-    inv.meals += 1;
-    state.stats.mealsCooked += 1;
-    pushToast('Roast berries ready. Press Q to eat.');
-    return EVENT_CRAFT;
-  }
-
-  function eat() {
-    const inv = state.inventory;
-    const p = state.player;
-    if (inv.meals > 0) {
-      inv.meals -= 1;
-      p.hunger = Math.min(PLAYER.maxHunger, p.hunger + CRAFT.roast.hunger);
-      p.health = Math.min(PLAYER.maxHealth, p.health + CRAFT.roast.health);
-      pushToast('You eat the roast berries. Warm and filling.');
-      return EVENT_EAT;
-    }
-    if (inv.berries > 0) {
-      inv.berries -= 1;
-      p.hunger = Math.min(PLAYER.maxHunger, p.hunger + BERRY_FOOD);
-      pushToast('You eat a berry. A little less hungry.');
-      return EVENT_EAT;
-    }
-    pushToast('Nothing to eat. Gather berries first.');
-    return EVENT_FAIL;
-  }
-
-  function updateWolves(dt) {
-    const p = state.player;
-    let events = 0;
-    for (const w of state.wolves) {
-      if (w.biteTimer > 0) w.biteTimer -= dt;
-      const d = distance(w.x, w.y, p.x, p.y);
-      const fireD = nearestFire(w.x, w.y);
-      const torchD = p.torchLit ? distance(w.x, w.y, p.x, p.y) : Infinity;
-      if (w.state === 'scout') {
-        // Daytime scout: circles far off, never attacks, watches.
-        const want = 300;
-        const ang = Math.atan2(w.y - p.y, w.x - p.x) + dt * 0.25;
-        const tx = p.x + Math.cos(ang) * want;
-        const ty = p.y + Math.sin(ang) * want;
-        w.x += (tx - w.x) * Math.min(1, dt * 0.8);
-        w.y += (ty - w.y) * Math.min(1, dt * 0.8);
-        if (state.phase === PHASE_NIGHT) w.state = 'stalk';
-        continue;
-      }
-      if (w.state === 'flee') {
-        const ang = Math.atan2(w.y - p.y, w.x - p.x);
-        w.x += Math.cos(ang) * WOLF.speed * 1.25 * dt;
-        w.y += Math.sin(ang) * WOLF.speed * 1.25 * dt;
-        if (w.x < 20 || w.x > WORLD.width - 20 || w.y < 20 || w.y > WORLD.height - 20) w.hp = 0;
-        continue;
-      }
-      if (state.phase === PHASE_DAWN || state.phase === PHASE_DAY) { w.state = 'flee'; continue; }
-      const nearFire = fireD < WOLF.fireKeepOut;
-      const nearTorch = torchD < WOLF.torchKeepOut;
-      if (nearFire || nearTorch) {
-        // Circle the light, looking for an opening.
-        let cx = p.x;
-        let cy = p.y;
-        let keepOut = WOLF.torchKeepOut;
-        if (nearFire) {
-          let bestD = Infinity;
-          for (const f of state.campfires) {
-            const d = distance(w.x, w.y, f.x, f.y);
-            if (d < bestD) { bestD = d; cx = f.x; cy = f.y; }
-          }
-          keepOut = WOLF.fireKeepOut;
-        }
-        const ang = Math.atan2(w.y - cy, w.x - cx) + dt * 0.45;
-        const tx = cx + Math.cos(ang) * (keepOut + 24);
-        const ty = cy + Math.sin(ang) * (keepOut + 24);
-        w.x += (tx - w.x) * Math.min(1, dt * 1.2);
-        w.y += (ty - w.y) * Math.min(1, dt * 1.2);
-        w.state = 'stalk';
-        continue;
-      }
-      if (d < WOLF.chaseRange) {
-        w.state = 'chase';
-        const ang = Math.atan2(p.y - w.y, p.x - w.x);
-        w.angle = ang;
-        w.x += Math.cos(ang) * WOLF.speed * dt;
-        w.y += Math.sin(ang) * WOLF.speed * dt;
-        if (d < WOLF.attackRange && w.biteTimer <= 0 && p.invulnerable <= 0) {
-          w.biteTimer = WOLF.biteCooldown;
-          p.health -= WOLF.biteDamage;
-          p.invulnerable = 0.8;
-          events |= EVENT_HIT;
-          const ka = Math.atan2(p.y - w.y, p.x - w.x);
-          p.x += Math.cos(ka) * 22;
-          p.y += Math.sin(ka) * 22;
-          burst(p.x, p.y, 8, '#e84b3f', 130, 3, 200);
-          pushToast('A wolf bites you!');
-        }
-      } else {
-        w.state = 'stalk';
-        const ang = Math.atan2(p.y - w.y, p.x - w.x);
-        w.x += Math.cos(ang) * WOLF.stalkSpeed * dt;
-        w.y += Math.sin(ang) * WOLF.stalkSpeed * dt;
-      }
-      if (w.hp <= WOLF.fleeHp) w.state = 'flee';
-    }
-    state.wolves = state.wolves.filter((w) => w.hp > 0);
-    return events;
-  }
-
-  function updateDeer(dt) {
-    const p = state.player;
-    for (const d of state.deer) {
-      d.bob += dt * 3;
-      const dist = distance(d.x, d.y, p.x, p.y);
-      if (d.state === 'flee') {
-        const ang = Math.atan2(d.y - p.y, d.x - p.x);
-        d.x += Math.cos(ang) * DEER.speed * 1.6 * dt;
-        d.y += Math.sin(ang) * DEER.speed * 1.6 * dt;
-        d.angle = ang;
-        if (dist > 260) d.state = 'wander';
-      } else if (dist < DEER.fleeRange) {
-        d.state = 'flee';
-      } else {
-        d.fleeTimer -= dt;
-        if (d.fleeTimer <= 0) {
-          d.fleeTimer = 2 + random() * 4;
-          d.angle = random() * Math.PI * 2;
-        }
-        d.x += Math.cos(d.angle) * DEER.speed * dt;
-        d.y += Math.sin(d.angle) * DEER.speed * dt;
-      }
-      d.x = Math.max(24, Math.min(WORLD.width - 24, d.x));
-      d.y = Math.max(24, Math.min(WORLD.height - 24, d.y));
-    }
-  }
-
-  function updateParticles(dt) {
-    for (const pt of state.particles) {
-      if (!pt.active) continue;
-      pt.life -= dt;
-      if (pt.life <= 0) { pt.active = false; continue; }
-      pt.vy += pt.gravity * dt;
-      pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
-    }
-    // Campfire embers rise on their own.
-    for (const f of state.campfires) {
-      if (random() < dt * 14) {
-        spawnParticle(f.x + (random() - 0.5) * 26, f.y - 6, (random() - 0.5) * 14, -34 - random() * 26, 0.8 + random() * 0.7, 2.5, '#ffb347', -30);
-      }
-    }
-    for (const c of state.clouds) {
-      c.x += c.speed * dt;
-      if (c.x - c.size > WORLD.width) c.x = -c.size;
-    }
-    for (const f of state.fireflies) {
-      f.phase += dt * f.speed;
-      f.x += Math.cos(f.phase) * 12 * dt;
-      f.y += Math.sin(f.phase * 1.3) * 10 * dt;
-    }
-    if (state.raining) {
-      for (const d of state.rainDrops) {
-        d.y += d.speed * dt;
-        d.x -= d.speed * 0.18 * dt;
-        if (d.y > WORLD.height) { d.y = -20; d.x = random() * WORLD.width; }
-        if (d.x < -20) d.x = WORLD.width;
-      }
-    }
-  }
-
-  function updateRegrow(dt) {
-    for (const t of state.trees) {
-      if (!t.alive) {
-        t.regrow -= dt;
-        if (t.regrow <= 0) { t.alive = true; t.hits = TREE.hits; }
-      }
-    }
-    for (const r of state.rocks) {
-      if (!r.alive) {
-        r.regrow -= dt;
-        if (r.regrow <= 0) { r.alive = true; r.hits = ROCK.hits; }
-      }
-    }
-    for (const b of state.bushes) {
-      if (b.berries <= 0) {
-        b.regrow -= dt;
-        if (b.regrow <= 0) b.berries = BUSH.berries;
-      }
-    }
-  }
-
-  /**
-   * One fixed step. `input` is { mx, my, gather, actions, aim } where aim is a world-space
-   * angle for the hatchet swing, or null to swing where the player faces. With `harmless` set
-   * (the title screen's backdrop) the clock and the world move but nothing can hurt the player.
-   */
-  function step(dt, input, harmless) {
-    let events = 0;
-    if (state.over) return events;
-    state.elapsed += dt;
-
-    // --- the clock ---
-    const prevPhase = state.phase;
-    state.dayTime += dt;
-    if (state.dayTime >= DAY.length) {
-      state.dayTime -= DAY.length;
-      state.day += 1;
-      state.player.torchLit = false;
-      if (random() < WEATHER.rainChancePerDay) {
-        state.raining = true;
-        state.rainTimer = WEATHER.rainSeconds;
-      }
-      pushToast(`Day ${state.day} dawns in Emberwood.`);
-    }
-    state.phase = phaseOf(state.dayTime);
-    if (state.phase !== prevPhase) {
-      if (state.phase === PHASE_NIGHT) {
-        events |= EVENT_NIGHT;
-        if (!harmless) {
-          pushToast('Night falls. The wolves are coming — stay near the fire.');
-          spawnNightWolves();
-        }
-      } else if (state.phase === PHASE_DAWN) {
-        events |= EVENT_DAWN;
-        if (!harmless) pushToast('Dawn breaks. You survived the night.');
-      }
-    }
-    if (state.raining) {
-      state.rainTimer -= dt;
-      if (state.rainTimer <= 0) state.raining = false;
-    }
-
-    // --- the player ---
-    const p = state.player;
-    if (p.invulnerable > 0) p.invulnerable = Math.max(0, p.invulnerable - dt);
-    if (p.swingTimer > 0) p.swingTimer = Math.max(0, p.swingTimer - dt);
-    movePlayer(input.mx, input.my, dt);
-
-    if (!harmless) {
-      // Hunger, starvation and warmth.
-      p.hunger = Math.max(0, p.hunger - DAY.hungerPerSecond * dt);
-      const nearFire = nearestFire(p.x, p.y) < CRAFT.campfire.lightRadius;
-      if (p.hunger <= 0) {
-        p.health -= DAY.starvePerSecond * dt;
-      } else if (p.hunger > 50) {
-        p.health = Math.min(PLAYER.maxHealth, p.health + DAY.regenPerSecond * (nearFire ? 2 : 1) * dt);
-      }
-      if (p.health <= 0) {
-        p.health = 0;
-        state.over = true;
-        return events | EVENT_OVER;
-      }
-
-      // Gathering (hold E) and the hatchet.
-      if (input.gather) events |= gather(dt);
-      else { p.gatherTarget = null; p.gatherProgress = 0; }
-      if (input.actions & ACTION_ATTACK) events |= swing(input.aim);
-      if (input.actions & ACTION_CRAFT_FIRE) events |= tryCraft('campfire');
-      if (input.actions & ACTION_CRAFT_TORCH) events |= tryCraft('torch');
-      if (input.actions & ACTION_CRAFT_ROAST) events |= tryCraft('roast');
-      if (input.actions & ACTION_EAT) events |= eat();
-    }
-
-    // --- the world ---
-    if (!state.scoutSpawned && state.day === 1 && !harmless) {
-      state.scoutSpawned = true;
-      const ang = random() * Math.PI * 2;
-      spawnWolf(p.x + Math.cos(ang) * 420, p.y + Math.sin(ang) * 300, true);
-      pushToast('Something watches from the treeline…');
-    }
-    events |= updateWolves(dt);
-    updateDeer(dt);
-    updateParticles(dt);
-    updateRegrow(dt);
-
-    // Toasts fade.
-    for (let i = state.toasts.length - 1; i >= 0; i -= 1) {
-      state.toasts[i].ttl -= dt;
-      if (state.toasts[i].ttl <= 0) state.toasts.splice(i, 1);
-    }
-
-    // --- the camera follows the player, clamped to the world ---
-    const tx = Math.max(0, Math.min(WORLD.width - VIEW.width, p.x - VIEW.width / 2));
-    const ty = Math.max(0, Math.min(WORLD.height - VIEW.height, p.y - VIEW.height / 2));
-    const k = Math.min(1, dt * 6);
-    state.camera.x += (tx - state.camera.x) * k;
-    state.camera.y += (ty - state.camera.y) * k;
-
-    return events;
-  }
-
-  reset();
   return {
-    state, reset, step, lightLevel, nearestFire, nearestResource, isNight, phaseOf,
-    spawnWolf, pushToast,
+    seed,
+    pond,
+    path,
+    nodes,
+    deer,
+    clouds,
+    fireflies,
+    grassTufts,
+    raining,
+    time: 26, // mid-morning of day 1
+    day: 1,
+    player: {
+      x: WORLD_W / 2,
+      y: WORLD_H / 2 + 60,
+      facing: -Math.PI / 2,
+      moving: false,
+      health: 100,
+      hunger: 100,
+      torchTime: 0,
+    },
+    inv: { wood: 0, stone: 0, berry: 0, meal: 0 },
+    campfire: null,
+    wolves: [],
+    particles: [],
+    toasts: [],
+    gather: null, // { node, progress }
+    started: false,
+    over: false,
+    won: false,
+    elapsed: 0,
+    stats: { gathered: 0, crafted: 0, eaten: 0, nights: 0 },
   };
+}
+
+export function addToast(world, text, seconds = 4) {
+  world.toasts.push({ text, left: seconds });
+  if (world.toasts.length > 3) world.toasts.shift();
+}
+
+export function spawnWolves(world, rng) {
+  const nightCount = 1 + world.day;
+  const cx = world.player.x;
+  const cy = world.player.y;
+  for (let i = 0; i < nightCount; i += 1) {
+    const a = (i / nightCount) * Math.PI * 2 + rng() * 0.8;
+    world.wolves.push({
+      x: clamp(cx + Math.cos(a) * 560, 40, WORLD_W - 40),
+      y: clamp(cy + Math.sin(a) * 420, 40, WORLD_H - 40),
+      state: 'stalk',
+      biteAt: 0,
+      growlAt: 0,
+      seed: rng(),
+    });
+  }
+}
+
+function nearestNode(world, kind) {
+  const p = world.player;
+  let best = null;
+  let bestD = Infinity;
+  for (const node of world.nodes) {
+    if (kind && node.kind !== kind) continue;
+    if (node.yields <= 0) continue;
+    const d = dist(p.x, p.y, node.x, node.y);
+    if (d < bestD) {
+      bestD = d;
+      best = node;
+    }
+  }
+  return bestD <= GATHER_RANGE + 14 ? { node: best, d: bestD } : null;
+}
+
+function lightAt(world, x, y) {
+  if (world.campfire && world.campfire.lit) {
+    if (dist(x, y, world.campfire.x, world.campfire.y) < FIRE_SAFE_RADIUS) return true;
+  }
+  if (world.player.torchTime > 0) {
+    if (dist(x, y, world.player.x, world.player.y) < TORCH_LIGHT_RADIUS) return true;
+  }
+  return false;
+}
+
+function burst(world, x, y, color, count, speed) {
+  for (let i = 0; i < count; i += 1) {
+    const a = Math.random() * Math.PI * 2;
+    const v = speed * (0.4 + Math.random() * 0.8);
+    world.particles.push({
+      x, y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v - 20,
+      life: 0.5 + Math.random() * 0.4,
+      max: 0.9,
+      color,
+      size: 2 + Math.random() * 2.5,
+    });
+  }
+}
+
+export function updateWorld(world, input, audio, dt) {
+  if (!world.started || world.over) return;
+  world.elapsed += dt;
+  const prevPhase = phaseAt(world.time);
+  world.time += dt;
+  const phase = phaseAt(world.time);
+
+  if (phase === 'dawn' && prevPhase === 'night') {
+    world.day += 1;
+    world.stats.nights += 1;
+    for (const node of world.nodes) {
+      if (node.yields < node.maxYields) node.yields += 1;
+    }
+    world.wolves = [];
+    addToast(world, `Dawn breaks. You survived the night — day ${world.day} begins.`, 5);
+    audio.dawn();
+  }
+  if (phase === 'night' && prevPhase === 'dusk') {
+    spawnWolves(world, mulberry32(world.seed * 1000 + world.day * 77));
+    addToast(world, 'Night falls. The wolves are coming — stay near the light.', 5);
+  }
+  if (phase === 'day' && prevPhase === 'dawn' && world.day === 1) {
+    addToast(world, 'Gather wood and stone, then build a campfire before dark.', 5);
+  }
+
+  // Daylight scout wolf on day one: a silhouette at the treeline.
+  if (world.day === 1 && phase === 'day' && world.wolves.length === 0 && world.elapsed > 12) {
+    world.wolves.push({
+      x: world.player.x + 420,
+      y: world.player.y - 260,
+      state: 'scout',
+      biteAt: 0,
+      growlAt: 0,
+      seed: 0.5,
+    });
+  }
+
+  const p = world.player;
+  const move = input.axis();
+  p.moving = move.x !== 0 || move.y !== 0;
+  if (p.moving) {
+    p.facing = Math.atan2(move.y, move.x);
+    p.x = clamp(p.x + move.x * PLAYER_SPEED * dt, 24, WORLD_W - 24);
+    p.y = clamp(p.y + move.y * PLAYER_SPEED * dt, 24, WORLD_H - 24);
+    // Keep the player out of the pond.
+    const pond = world.pond;
+    const dx = (p.x - pond.x) / pond.rx;
+    const dy = (p.y - pond.y) / pond.ry;
+    if (dx * dx + dy * dy < 1) {
+      const a = Math.atan2(dy, dx);
+      p.x = pond.x + Math.cos(a) * pond.rx * 1.02;
+      p.y = pond.y + Math.sin(a) * pond.ry * 1.02;
+    }
+  }
+
+  // Gathering: hold E near a node.
+  const near = nearestNode(world, null);
+  if (input.isDown('KeyE') && near) {
+    if (!world.gather || world.gather.node !== near.node) {
+      world.gather = { node: near.node, progress: 0 };
+    }
+    world.gather.progress += dt / GATHER_TIME;
+    if (world.gather.progress >= 1) {
+      const node = world.gather.node;
+      node.yields -= 1;
+      const gain = { tree: 'wood', rock: 'stone', bush: 'berry' }[node.kind];
+      world.inv[gain] += 1;
+      world.stats.gathered += 1;
+      burst(world, node.x, node.y - 10, gain === 'wood' ? '#8a5a2e' : gain === 'stone' ? '#b9b9c0' : '#d84a6a', 8, 70);
+      audio.chop();
+      world.gather = null;
+    }
+  } else {
+    world.gather = null;
+  }
+
+  // Crafting.
+  if (input.wasPressed('Digit1')) tryCraft(world, audio, 'campfire');
+  if (input.wasPressed('Digit2')) tryCraft(world, audio, 'torch');
+  if (input.wasPressed('Digit3')) tryCraft(world, audio, 'roast');
+  if (input.wasPressed('KeyQ')) tryEat(world, audio);
+
+  // Campfire fuel.
+  if (world.campfire && world.campfire.lit) {
+    world.campfire.fuel -= dt;
+    if (Math.random() < dt * 6) {
+      burst(world, world.campfire.x + (Math.random() - 0.5) * 26, world.campfire.y - 8, Math.random() < 0.5 ? '#ff8c2e' : '#ffd23e', 1, 26);
+    }
+    if (world.campfire.fuel <= 0) {
+      world.campfire.lit = false;
+      addToast(world, 'The campfire has burned out.', 4);
+      audio.stopFireCrackle();
+    }
+  }
+  if (p.torchTime > 0) p.torchTime -= dt;
+
+  // Hunger and health.
+  p.hunger = clamp(p.hunger - HUNGER_DRAIN_PER_SEC * dt, 0, 100);
+  if (p.hunger <= 0) {
+    p.health -= HUNGER_STARVE_DAMAGE_PER_SEC * dt;
+  } else if (p.hunger > 40 && (!world.campfire || !world.campfire.lit || dist(p.x, p.y, world.campfire.x, world.campfire.y) < FIRE_LIGHT_RADIUS)) {
+    p.health = clamp(p.health + HEALTH_REGEN_PER_SEC * dt, 0, 100);
+  }
+  if (p.health <= 0) {
+    p.health = 0;
+    world.over = true;
+    world.won = false;
+  }
+  if (world.day >= 3 && phase === 'dawn') {
+    world.over = true;
+    world.won = true;
+  }
+
+  updateWolves(world, audio, dt);
+  updateDeer(world, dt);
+
+  for (const cloud of world.clouds) {
+    cloud.x += cloud.v * dt;
+    if (cloud.x - cloud.s > WORLD_W) cloud.x = -cloud.s;
+  }
+  for (const fly of world.fireflies) {
+    fly.p += dt * 0.7;
+    fly.x += Math.cos(fly.p) * 12 * dt;
+    fly.y += Math.sin(fly.p * 1.3) * 10 * dt;
+  }
+  for (let i = world.particles.length - 1; i >= 0; i -= 1) {
+    const pt = world.particles[i];
+    pt.life -= dt;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vy += 40 * dt;
+    if (pt.life <= 0) world.particles.splice(i, 1);
+  }
+  for (let i = world.toasts.length - 1; i >= 0; i -= 1) {
+    world.toasts[i].left -= dt;
+    if (world.toasts[i].left <= 0) world.toasts.splice(i, 1);
+  }
+}
+
+function tryCraft(world, audio, what) {
+  const p = world.player;
+  if (what === 'campfire') {
+    if (world.campfire && world.campfire.lit) {
+      addToast(world, 'The campfire is already burning.', 3);
+      return;
+    }
+    if (world.inv.wood < COSTS.campfire.wood || world.inv.stone < COSTS.campfire.stone) {
+      addToast(world, `Campfire needs ${COSTS.campfire.wood} wood and ${COSTS.campfire.stone} stone.`, 3);
+      return;
+    }
+    world.inv.wood -= COSTS.campfire.wood;
+    world.inv.stone -= COSTS.campfire.stone;
+    world.campfire = { x: p.x + Math.cos(p.facing) * 34, y: p.y + Math.sin(p.facing) * 34, fuel: FIRE_FUEL_SECONDS, lit: true };
+    world.stats.crafted += 1;
+    burst(world, world.campfire.x, world.campfire.y - 6, '#ff8c2e', 16, 90);
+    addToast(world, 'Campfire built. Its light keeps the wolves back.', 4);
+    audio.craft();
+    audio.startFireCrackle();
+  }
+  if (what === 'torch') {
+    if (world.inv.wood < COSTS.torch.wood) {
+      addToast(world, `A torch needs ${COSTS.torch.wood} wood.`, 3);
+      return;
+    }
+    world.inv.wood -= COSTS.torch.wood;
+    p.torchTime = TORCH_SECONDS;
+    world.stats.crafted += 1;
+    addToast(world, 'Torch lit — a small circle of safety follows you.', 4);
+    audio.craft();
+  }
+  if (what === 'roast') {
+    const nearFire = world.campfire && world.campfire.lit
+      && dist(p.x, p.y, world.campfire.x, world.campfire.y) < FIRE_LIGHT_RADIUS;
+    if (!nearFire) {
+      addToast(world, 'Roast berries only beside a lit campfire.', 3);
+      return;
+    }
+    if (world.inv.berry < COSTS.roast.berry) {
+      addToast(world, `Roasting needs ${COSTS.roast.berry} berries.`, 3);
+      return;
+    }
+    world.inv.berry -= COSTS.roast.berry;
+    world.inv.meal += 1;
+    world.stats.crafted += 1;
+    addToast(world, 'Roast berries ready. Press Q to eat.', 4);
+    audio.craft();
+  }
+}
+
+function tryEat(world, audio) {
+  const p = world.player;
+  if (world.inv.meal > 0) {
+    world.inv.meal -= 1;
+    p.hunger = clamp(p.hunger + MEAL_HUNGER, 0, 100);
+    world.stats.eaten += 1;
+    addToast(world, 'You eat a warm roast meal.', 3);
+    audio.eat();
+    return;
+  }
+  if (world.inv.berry > 0) {
+    world.inv.berry -= 1;
+    p.hunger = clamp(p.hunger + BERRY_HUNGER, 0, 100);
+    world.stats.eaten += 1;
+    addToast(world, 'You eat a raw berry. Better than nothing.', 3);
+    audio.eat();
+    return;
+  }
+  addToast(world, 'Nothing to eat. Gather berries first.', 3);
+}
+
+function updateWolves(world, audio, dt) {
+  const p = world.player;
+  const phase = phaseAt(world.time);
+  for (const wolf of world.wolves) {
+    const d = dist(wolf.x, wolf.y, p.x, p.y);
+    const inLight = lightAt(world, wolf.x, wolf.y);
+    if (wolf.state === 'scout') {
+      // Day-one watcher: keeps its distance, never attacks.
+      if (phase === 'night') wolf.state = 'stalk';
+      continue;
+    }
+    if (inLight) {
+      wolf.state = 'flee';
+    } else if (d < 230 && phase === 'night') {
+      wolf.state = 'chase';
+    } else if (wolf.state === 'chase' && d > 320) {
+      wolf.state = 'stalk';
+    }
+    if (wolf.state === 'stalk') {
+      const a = angleTo(wolf.x, wolf.y, p.x, p.y) + Math.sin(world.elapsed * 0.6 + wolf.seed * 9) * 0.9;
+      wolf.x += Math.cos(a) * WOLF_STALK_SPEED * 0.55 * dt;
+      wolf.y += Math.sin(a) * WOLF_STALK_SPEED * 0.55 * dt;
+      wolf.x = clamp(wolf.x, 30, WORLD_W - 30);
+      wolf.y = clamp(wolf.y, 30, WORLD_H - 30);
+    } else if (wolf.state === 'chase') {
+      const a = angleTo(wolf.x, wolf.y, p.x, p.y);
+      wolf.x += Math.cos(a) * WOLF_CHASE_SPEED * dt;
+      wolf.y += Math.sin(a) * WOLF_CHASE_SPEED * dt;
+      if (d < 34 && world.elapsed - wolf.biteAt > WOLF_BITE_COOLDOWN) {
+        wolf.biteAt = world.elapsed;
+        p.health = clamp(p.health - WOLF_BITE_DAMAGE, 0, 100);
+        p.x = clamp(p.x + Math.cos(a) * 26, 24, WORLD_W - 24);
+        p.y = clamp(p.y + Math.sin(a) * 26, 24, WORLD_H - 24);
+        burst(world, p.x, p.y, '#c94a4a', 10, 80);
+        audio.bite();
+        addToast(world, 'A wolf bites you! Get to the firelight!', 3);
+      }
+      if (world.elapsed - wolf.growlAt > 7 && Math.random() < dt * 0.3) {
+        wolf.growlAt = world.elapsed;
+        audio.growl();
+      }
+    } else if (wolf.state === 'flee') {
+      const a = angleTo(p.x, p.y, wolf.x, wolf.y);
+      wolf.x += Math.cos(a) * WOLF_CHASE_SPEED * 1.05 * dt;
+      wolf.y += Math.sin(a) * WOLF_CHASE_SPEED * 1.05 * dt;
+      wolf.x = clamp(wolf.x, 30, WORLD_W - 30);
+      wolf.y = clamp(wolf.y, 30, WORLD_H - 30);
+      if (d > 380) wolf.state = 'stalk';
+    }
+  }
+}
+
+function updateDeer(world, dt) {
+  const p = world.player;
+  for (const deer of world.deer) {
+    const d = dist(deer.x, deer.y, p.x, p.y);
+    if (d < 130) deer.flee = 1.6;
+    if (deer.flee > 0) {
+      deer.flee -= dt;
+      const a = angleTo(p.x, p.y, deer.x, deer.y);
+      deer.x = clamp(deer.x + Math.cos(a) * 150 * dt, 30, WORLD_W - 30);
+      deer.y = clamp(deer.y + Math.sin(a) * 150 * dt, 30, WORLD_H - 30);
+      deer.dir = a;
+    } else {
+      deer.graze -= dt;
+      if (deer.graze <= 0) {
+        deer.graze = 2 + Math.random() * 3;
+        deer.dir = Math.random() * Math.PI * 2;
+      }
+      deer.x = clamp(deer.x + Math.cos(deer.dir) * 14 * dt, 30, WORLD_W - 30);
+      deer.y = clamp(deer.y + Math.sin(deer.dir) * 14 * dt, 30, WORLD_H - 30);
+    }
+  }
 }
